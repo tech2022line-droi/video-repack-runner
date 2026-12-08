@@ -13,6 +13,7 @@ AES-128 HLS is not DRM and cannot prevent screen recording.
 """
 import argparse, hashlib, json, os, re, secrets, subprocess, sys, tempfile, time
 from pathlib import Path
+from fractions import Fraction
 
 # height -> (video kbps, audio kbps, H.264 profile). Rungs above the source height are dropped (no upscaling).
 LADDER = {360: (800, 96, 'main'), 540: (1400, 128, 'high'), 720: (2500, 128, 'high'), 1080: (4500, 160, 'high')}
@@ -56,6 +57,15 @@ def avc_codec(stream):
 def fps_of(stream):
     n, d = (stream.get('avg_frame_rate') or '0/1').split('/')
     return float(n) / float(d) if float(d) else 0.0
+
+def output_rate(stream):
+    avg = fps_of(stream)
+    if not 1 <= avg <= 120: raise ValueError('Unsupported source frame rate')
+    nominal = Fraction(stream.get('r_frame_rate') or '0/1')
+    if 1 <= nominal <= 120 and abs(float(nominal) - avg) <= 0.1:
+        return nominal
+    return Fraction(round(avg), 1)
+
 
 def plan(src_height, heights=None):
     wanted = sorted(heights or LADDER)
@@ -109,6 +119,21 @@ def audit_ivs(asset_dir, uri=None):
             seen[iv] = f'{v.name}:{seg}'
     return {'variants': len(variants), 'segments': total, 'unique_ivs': len(seen)}
 
+def verify_encrypted_segment(key, iv, src, dst):
+    from cryptography.hazmat.primitives import padding
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+    ciphertext = dst.read_bytes()
+    if len(ciphertext) < 16 or len(ciphertext) % 16:
+        raise ValueError('Invalid encrypted segment length')
+    try:
+        dec = Cipher(algorithms.AES(key), modes.CBC(iv)).decryptor()
+        unpad = padding.PKCS7(128).unpadder()
+        plain = unpad.update(dec.update(ciphertext) + dec.finalize()) + unpad.finalize()
+    except ValueError:
+        raise ValueError('Encrypted segment verification failed') from None
+    if plain != src.read_bytes(): raise ValueError('Encrypted segment differs from source')
+
+
 def encrypt_segment(key, iv, src, dst):
     from cryptography.hazmat.primitives import padding
     from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
@@ -117,6 +142,7 @@ def encrypt_segment(key, iv, src, dst):
     with src.open('rb') as i, dst.open('xb') as o:
         for b in iter(lambda: i.read(1024 * 1024), b''): o.write(enc.update(pad.update(b)))
         o.write(enc.update(pad.finalize()) + enc.finalize())
+    verify_encrypted_segment(key, iv, src, dst)
 
 def first_packet_is_key(path):
     out = run(['ffprobe', '-v', 'error', '-select_streams', 'v:0', '-read_intervals', '%+#1', '-show_entries', 'packet=flags', '-of', 'csv=p=0', str(path)])
@@ -139,7 +165,7 @@ def package(source, asset, output, keys, heights=None, segment_seconds=4, preset
         start = fingerprint(source); info = probe(source)
         v = [s for s in info['streams'] if s['codec_type'] == 'video']; a = [s for s in info['streams'] if s['codec_type'] == 'audio']
         if len(v) != 1 or len(a) != 1: raise ValueError('Exactly one video and one audio stream required')
-        src_dur = float(info['format']['duration']); src_h = int(v[0]['height']); fps = fps_of(v[0])
+        src_dur = float(info['format']['duration']); src_h = int(v[0]['height']); rate = output_rate(v[0]); fps = float(rate)
         if src_dur <= 0 or fps <= 0: raise ValueError('Unreadable source timing')
         rungs = plan(src_h, heights); seg = int(segment_seconds)
         key = secrets.token_bytes(16)
@@ -152,7 +178,7 @@ def package(source, asset, output, keys, heights=None, segment_seconds=4, preset
                 t = time.monotonic()
                 # Identical forced keyframe times in every rendition => aligned segment boundaries for seamless switching.
                 run(['ffmpeg', '-nostdin', '-v', 'error', '-n', '-i', str(source), '-map', '0:v:0', '-map', '0:a:0',
-                     '-vf', f'scale=-2:{h}:flags=lanczos,format=yuv420p', '-c:v', 'libx264', '-preset', preset, '-profile:v', profile,
+                     '-vf', f'fps={rate},scale=-2:{h}:flags=lanczos,format=yuv420p', '-c:v', 'libx264', '-preset', preset, '-profile:v', profile,
                      # crf=None keeps the original fixed-bitrate rungs. With crf, quality-based rate control is capped at the
                      # rung bitrate: same ceiling, far smaller files for screen/board recordings (owner size request 2026-12-08).
                      *(['-b:v', f'{vk}k', '-maxrate', f'{int(vk * 1.1)}k', '-bufsize', f'{int(vk * 1.5)}k'] if crf is None else
@@ -250,8 +276,9 @@ def validate(work, variants, raw, uri, src_dur, key, seg):
     for x in variants:
         for s in x['segments']:
             b = (work / s).read_bytes()
-            # Ciphertext: block-aligned, no visible MPEG-TS sync pattern, no key bytes.
-            if len(b) % 16 or (b[:1] == b'\x47' and b[188:189] == b'\x47'): raise ValueError('Segment is not encrypted')
+            # CBC ciphertext can coincidentally contain TS sync bytes. encrypt_segment already
+            # verified every segment by decrypting it and comparing it to the original bytes.
+            if len(b) < 16 or len(b) % 16: raise ValueError('Invalid encrypted segment length')
             if key in b or key.hex().encode() in b: raise ValueError('Key material found in publishable assets')
         pl = (work / f'{x["name"]}.m3u8').read_text(encoding='utf-8')
         if key.hex() in pl: raise ValueError('Key material found in playlist')
