@@ -6,6 +6,7 @@ import json
 import os
 import re
 from pathlib import Path
+from r2_index_client import new_client, safe_error
 
 BUCKET = 'techline-videos'
 CATALOG = 'migration-catalog/v1/catalog.json'
@@ -111,7 +112,7 @@ def audit(reader, rows):
             pubs.add(pid); mapping[row['video_id']] = a
             objects += len(listed); total_bytes += r['total_bytes']; single += int(len(r['renditions'])==1)
         except Exception as e:
-            issues.append({'asset_id':a,'reason':str(e) if type(e) is ValueError else type(e).__name__})
+            issues.append({'asset_id':a,'reason':str(e) if type(e) is ValueError else type(e).__name__, 'diagnostic':safe_error(e)})
     ready = len(mapping)==len(rows) and not issues
     report = {'schema':'tl-index-audit-v1','expected':len(rows),'verified':len(mapping),'ready':ready,'objects':objects,'encrypted_bytes':total_bytes,'single_quality':single,'issues':issues,'verification_scope':'receipt identity, current object inventory and playlist SHA-256; segment SHA-256 relies on runner readback receipts'}
     index = canonical({'schema':'tl-abr-move-index-v1','videos':mapping}) if ready else None
@@ -121,11 +122,7 @@ def audit(reader, rows):
 
 class R2Reader:
     def __init__(self):
-        import boto3
-        from botocore.config import Config
-        account=os.environ['CLOUDFLARE_ACCOUNT_ID']
-        require(matches(re.compile(r'[0-9a-fA-F]{32}\Z'),account),'invalid account')
-        self.s3=boto3.client('s3',endpoint_url='https://'+account+'.r2.cloudflarestorage.com',region_name='auto',config=Config(signature_version='s3v4',s3={'addressing_style':'path'},retries={'total_max_attempts':5,'mode':'standard'},connect_timeout=15,read_timeout=120,request_checksum_calculation='when_required',response_checksum_validation='when_required'))
+        self.s3 = new_client()
     def read(self,key,limit):
         try: r=self.s3.get_object(Bucket=BUCKET,Key=key)
         except self.s3.exceptions.ClientError as e:

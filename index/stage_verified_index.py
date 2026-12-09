@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Audit the complete library, then stage only its private immutable index."""
 import json
+from collections import Counter
+from r2_index_client import safe_error
 from build_verified_index import (ASSET, VID, SHA, COUNT, BUCKET, CATALOG,
                                   R2Reader, audit, catalogue, sha, strict,
                                   matches, require)
@@ -36,14 +38,20 @@ def stage_index(reader, report, index):
 
 
 def main():
+    print('INDEX PHASE: client', flush=True)
     reader = R2Reader()
+    print('INDEX PHASE: catalogue', flush=True)
     raw = reader.read(CATALOG, 8 << 20)
     require(raw is not None, 'missing catalogue')
+    print('INDEX PHASE: audit', flush=True)
     report, index = audit(reader, catalogue(raw))
     summary = {k: report[k] for k in ('expected', 'verified', 'ready', 'objects', 'encrypted_bytes', 'single_quality')}
     print(json.dumps(summary), flush=True)
     if not report['ready'] or index is None:
+        counts = Counter(json.dumps(x.get('diagnostic', {'type':'MissingReceipt'}), sort_keys=True) for x in report['issues'])
+        print(json.dumps({'issue_counts': [{'diagnostic':json.loads(k), 'count':v} for k,v in sorted(counts.items())]}), flush=True)
         return 2
+    print('INDEX PHASE: private staging', flush=True)
     digest = stage_index(reader, report, index)
     print(json.dumps({'index_sha256': digest, 'private_candidate_staged': True,
                       'activation_authorized': False}), flush=True)
@@ -54,5 +62,5 @@ if __name__ == '__main__':
     try:
         raise SystemExit(main())
     except Exception as exc:
-        print('INDEX STOP:', type(exc).__name__)
+        print('INDEX STOP:', json.dumps(safe_error(exc), sort_keys=True), flush=True)
         raise SystemExit(1) from None
