@@ -70,6 +70,7 @@ jobs:
           python3 -m py_compile move_abr.py tools/package_abr.py tools/seek_verifier.py stage2/publication_verifier.py stage2/frame_timing.py
           python3 tests/test_frame_timing.py
           python3 tools/test_seek_verifier.py
+          python3 tools/test_first_packet.py
       - name: Repair one selected asset
         env:
           TARGET_PREFIX: ${{ matrix.target }}

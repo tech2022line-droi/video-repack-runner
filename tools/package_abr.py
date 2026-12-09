@@ -165,8 +165,12 @@ def encrypt_segment(key, iv, src, dst):
     verify_encrypted_segment(key, iv, src, dst)
 
 def first_packet_is_key(path):
-    out = run(['ffprobe', '-v', 'error', '-select_streams', 'v:0', '-read_intervals', '%+#1', '-show_entries', 'packet=flags', '-of', 'csv=p=0', str(path)])
-    return out.startswith('K')
+    # TS segments are already known to be MPEG-TS; read packets sequentially.
+    # Do not seek on short/non-indexed segments merely to inspect the first packet.
+    out = json.loads(run(['ffprobe', '-v', 'error', '-f', 'mpegts', '-select_streams', 'v:0', '-show_packets', '-show_entries', 'packet=flags', '-of', 'json', str(path)]))
+    packets = out.get('packets', [])
+    flags = packets[0].get('flags', '') if packets else ''
+    return isinstance(flags, str) and flags.startswith('K') and 'C' not in flags
 
 def package(source, asset, output, keys, heights=None, segment_seconds=4, preset='medium', key_uri='/api/hls-key/{asset_id}', crf=None):
     if not ASSET.fullmatch(asset): raise ValueError('Invalid asset ID')
