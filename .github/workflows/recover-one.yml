@@ -1,0 +1,44 @@
+name: Recover one omitted video
+on:
+  workflow_dispatch:
+    inputs:
+      spec_sha256:
+        description: 'SHA-256 of approved private recovery specification (not a video ID)'
+        required: true
+        type: string
+permissions:
+  contents: read
+concurrency:
+  group: move-videos
+  cancel-in-progress: false
+jobs:
+  recover:
+    if: github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Validate recovery before media access
+        run: |
+          set -euo pipefail
+          python3 -m unittest discover -s index -p 'test_recover_one.py' -v
+      - name: Existing media dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends ffmpeg
+          python3 -m pip install --quiet 'boto3>=1.36,<2' 'cryptography>=43,<47'
+      - name: Recover one privately specified video and stage immutable expanded index
+        env:
+          RECOVERY_SPEC_SHA: ${{ inputs.spec_sha256 }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          MEDIA_KEK_HEX: ${{ secrets.MEDIA_KEK_HEX }}
+          AWS_EC2_METADATA_DISABLED: 'true'
+        run: |
+          set -euo pipefail
+          set +x
+          python3 -u index/recover_one.py --spec-sha256 "$RECOVERY_SPEC_SHA"
