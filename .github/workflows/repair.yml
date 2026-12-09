@@ -13,12 +13,15 @@ concurrency:
   group: move-videos
   cancel-in-progress: false
 jobs:
-  repair:
+  plan:
     if: github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 355
+    timeout-minutes: 10
+    outputs:
+      targets: ${{ steps.targets.outputs.targets }}
     steps:
-      - name: Verify original run is finished and target list is valid
+      - name: Verify both previous runs finished and select unique targets
+        id: targets
         env:
           GH_TOKEN: ${{ github.token }}
           TARGET_PREFIXES: ${{ inputs.targets }}
@@ -26,16 +29,32 @@ jobs:
           set -euo pipefail
           python3 - <<'PY'
           import json, os, re, urllib.request
+          allowed = set('v-dd9938d14d,v-f2937d356e,v-98727b2db8,v-0b8bd8c56d,v-036ae63c86,v-bfb709bdff,v-d141297562,v-e7faa65e7f,v-3138fb6c6c'.split(','))
           prefixes = os.environ['TARGET_PREFIXES'].split(',')
-          if not 1 <= len(prefixes) <= 354 or len(set(prefixes)) != len(prefixes) or any(not re.fullmatch(r'v-[0-9a-f]{10}', p) for p in prefixes):
+          if not 1 <= len(prefixes) <= 9 or len(set(prefixes)) != len(prefixes) or any(not re.fullmatch(r'v-[0-9a-f]{10}', p) or p not in allowed for p in prefixes):
               raise SystemExit('Invalid or duplicate retry target')
-          request = urllib.request.Request('https://api.github.com/repos/tech2022line-droi/video-repack-runner/actions/runs/48147417907', headers={'Authorization': 'Bearer ' + os.environ['GH_TOKEN'], 'Accept': 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28'})
-          with urllib.request.urlopen(request, timeout=30) as response:
-              run = json.load(response)
-          if run.get('id') != 48147417907 or run.get('status') != 'completed':
-              raise SystemExit('Original run is not finished; no media access')
-          print('Preflight passed; requested targets:', len(prefixes))
+          for run_id in (48147417907, 48222112991):
+              request = urllib.request.Request(f'https://api.github.com/repos/tech2022line-droi/video-repack-runner/actions/runs/{run_id}', headers={'Authorization': 'Bearer ' + os.environ['GH_TOKEN'], 'Accept': 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28'})
+              with urllib.request.urlopen(request, timeout=30) as response:
+                  run = json.load(response)
+              if run.get('id') != run_id or run.get('status') != 'completed':
+                  raise SystemExit('Earlier run is not finished; no media access')
+          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as f:
+              f.write('targets=' + json.dumps(prefixes, separators=(',', ':')) + '\n')
+          print('Preflight passed; parallel targets:', len(prefixes))
           PY
+  repair:
+    if: github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && github.ref == 'refs/heads/main'
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    strategy:
+      fail-fast: false
+      max-parallel: 9
+      matrix:
+        target: ${{ fromJSON(needs.plan.outputs.targets) }}
+    name: Repair ${{ matrix.target }}
+    steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
@@ -45,9 +64,15 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends ffmpeg
           python3 -m pip install --quiet 'boto3>=1.36,<2' 'cryptography>=43,<47'
-      - name: Repair selected assets only
+      - name: Validate repair tools before media access
+        run: |
+          set -euo pipefail
+          python3 -m py_compile move_abr.py tools/package_abr.py tools/seek_verifier.py stage2/publication_verifier.py stage2/frame_timing.py
+          python3 tests/test_frame_timing.py
+          python3 tools/test_seek_verifier.py
+      - name: Repair one selected asset
         env:
-          TARGET_PREFIXES: ${{ inputs.targets }}
+          TARGET_PREFIX: ${{ matrix.target }}
           AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
@@ -56,4 +81,4 @@ jobs:
         run: |
           set -euo pipefail
           set +x
-          python3 -u move_abr.py --only-prefix "$TARGET_PREFIXES"
+          python3 -u move_abr.py --only-prefix "$TARGET_PREFIX"

@@ -13,6 +13,13 @@ AES-128 HLS is not DRM and cannot prevent screen recording.
 """
 import argparse, hashlib, json, os, re, secrets, subprocess, sys, tempfile, time
 from pathlib import Path
+
+# Bind helper identity to the packager hash recorded in every publication profile.
+_seek_source = Path(__file__).resolve().with_name('seek_verifier.py')
+if hashlib.sha256(_seek_source.read_bytes()).hexdigest() != '131d9891c57def3ce7f4460156a6366aca9b55e8717b6029d272e0a0158fb322':
+    raise RuntimeError('seek verifier source mismatch')
+sys.path.insert(0, str(_seek_source.parent))
+from seek_verifier import verify_hls_seek
 from fractions import Fraction
 
 # height -> (video kbps, audio kbps, H.264 profile). Rungs above the source height are dropped (no upscaling).
@@ -302,17 +309,10 @@ def validate(work, variants, raw, uri, src_dur, key, seg):
             run(['ffmpeg', '-nostdin', '-v', 'error', '-xerror', *LOCAL, '-i', str(check), '-f', 'null', '-'])
             fmt = probe(check, local=True)['format']; dur = float(fmt['duration']); t0 = float(fmt.get('start_time') or 0)
             if abs(dur - src_dur) > 0.35: raise ValueError('Rendition duration mismatch')
-            # Seek accuracy: decode one frame at ~60% and verify its timestamp is near the target.
-            target = round(src_dur * 0.6, 2)
-            pts = run(['ffprobe', '-v', 'error', *LOCAL, '-read_intervals', f'{target + t0}%+#1', '-select_streams', 'v:0',
-                       '-show_entries', 'frame=pts_time', '-of', 'csv=p=0', str(check)]).splitlines()
-            # MPEG-TS timestamps start at start_time (~1.4 s); report the seek relative to presentation start.
-            got = float(pts[0].split(',')[0]) - t0 if pts else -1  # FFmpeg 8 csv may append an empty field
         finally:
             check.unlink(missing_ok=True)
-        checks[x['name']] = {'decoded': True, 'duration_s': round(dur, 3), 'seek_target_s': target, 'seek_first_frame_s': round(got, 3),
-                             'seek_within_one_segment': -0.05 <= target - got <= seg + 0.1}
-        if not checks[x['name']]['seek_within_one_segment']: raise ValueError('Seek landed outside the target segment')
+        seek = verify_hls_seek(work, x, raw, uri, src_dur, seg, run, LOCAL, segment_ivs)
+        checks[x['name']] = {'decoded': True, 'duration_s': round(dur, 3), **seek}
     return checks
 
 def main():
