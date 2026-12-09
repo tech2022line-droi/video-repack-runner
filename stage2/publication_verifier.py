@@ -26,6 +26,8 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 SEC032 = HERE.parent / 'sec032'
 sys.path.insert(0, str(SEC032))
+sys.path.insert(0, str(HERE))
+from frame_timing import verify_frame_timing
 from cryptography.hazmat.primitives import padding  # noqa: E402
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes  # noqa: E402
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM  # noqa: E402
@@ -41,7 +43,7 @@ NAME = re.compile(r'(?:index\.m3u8|v[1-9][0-9]{2,3}\.m3u8|v[1-9][0-9]{2,3}_[0-9]
 KEY_FIELDS = ('asset_id', 'version', 'kid', 'iv', 'ciphertext', 'source_sha256', 'manifest_sha256', 'enabled')
 ID_FIELDS = ('publication_id', 'source_asset_id', 'source_sha256', 'profile_sha256', 'generation', 'report_sha256')
 AVC_PROFILE = {66: ('Baseline', 'Constrained Baseline'), 77: ('Main',), 100: ('High',)}
-VERIFIER_SOURCES = (HERE / 'publication_verifier.py', SEC032 / 'abr_playlist_contract.py', SEC032 / 'abr_recovery_gate.py', SEC032 / 'private_io.py')
+VERIFIER_SOURCES = (HERE / 'publication_verifier.py', HERE / 'frame_timing.py', SEC032 / 'abr_playlist_contract.py', SEC032 / 'abr_recovery_gate.py', SEC032 / 'private_io.py')
 
 def sha(raw): return hashlib.sha256(raw).hexdigest()
 def canon(obj): return json.dumps(obj, sort_keys=True, separators=(',', ':'), ensure_ascii=True, allow_nan=False).encode('ascii')
@@ -93,15 +95,10 @@ def _segment_media(info, want):
     require(v.get('codec_name') == 'h264' and a.get('codec_name') == 'aac' and a.get('profile') == 'LC', 'codec differs from CODECS')
     require((v.get('width'), v.get('height')) == (want['width'], want['height']), 'decoded resolution differs from RESOLUTION')
     require(v.get('profile') in AVC_PROFILE.get(want['profile_idc'], ()) and v.get('level') == want['level'], 'decoded H.264 profile/level differs from CODECS')
-    fps = _frac(v.get('r_frame_rate', '0/1'))
-    require(fps > 0 and abs(float(fps) - want['fps']) <= 0.01, 'decoded frame rate differs from FRAME-RATE')
-    vp = [p for p in info.get('packets', []) if p.get('stream_index') == v['index'] and p.get('pts_time') not in (None, 'N/A')]
+    vp = [p for p in info.get('packets', []) if p.get('stream_index') == v['index']]
     require(vp, 'segment without video')
     require(vp[0].get('flags', '').startswith('K'), 'segment does not start with an independent key frame')
-    pts = [float(p['pts_time']) for p in vp]
-    last = max(range(len(vp)), key=lambda i: pts[i])
-    frame = float(vp[last].get('duration_time') or 1 / fps)
-    return {'start': min(pts), 'end': pts[last] + frame, 'frame': 1 / float(fps)}
+    return verify_frame_timing(vp, want['fps'])
 
 def _decrypt(raw, key, iv):
     dec = Cipher(algorithms.AES(key), modes.CBC(iv)).decryptor(); unpad = padding.PKCS7(128).unpadder()
