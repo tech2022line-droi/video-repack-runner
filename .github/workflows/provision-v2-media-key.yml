@@ -75,14 +75,29 @@ jobs:
               for n,v in [('VIDEO_INDEX_EXPECTED_COUNT','355'),('VIDEO_INDEX_SHA256','6b838875fab799181bd3ffc9a046fcafc21d439c209c9927c25e9c7b8d7da8a1'),('PARENT_ORIGINS','https://techlineacademy.online https://www.techlineacademy.online')]:
                   b=binding(n)
                   require(b.get('type')=='plain_text' and b.get('text')==v,'VARIABLE_'+n)
-              require(not any(b.get('name') in ('MEDIA_KEK_HEX','WEB_LINK_SECRET_V2','WEB_BRIDGE_SECRET') for b in bindings),'EXISTING_SECRET_OR_ACTIVE_CONFIG')
-              print('Verified exact candidate code and public configuration. No existing media or authority secrets.',flush=True)
-              api('PUT','/secrets',{'name':'MEDIA_KEK_HEX','type':'secret_text','text':kek})
+              require(not any(b.get('name') in ('WEB_LINK_SECRET_V2','WEB_BRIDGE_SECRET') for b in bindings),'EXISTING_AUTHORITY_CONFIG')
+              def list_secrets():
+                  print('CHECK_SECRET_LIST',flush=True)
+                  result=api('GET','/secrets')
+                  require(isinstance(result,list) and all(isinstance(b,dict) for b in result),'SECRET_LIST_FORMAT')
+                  require(not any(b.get('name') in ('WEB_LINK_SECRET_V2','WEB_BRIDGE_SECRET') for b in result),'EXISTING_AUTHORITY_CONFIG')
+                  return [b for b in result if b.get('name')=='MEDIA_KEK_HEX']
+              found=list_secrets()
+              existing=[b for b in bindings if b.get('name')=='MEDIA_KEK_HEX']
+              require(len(found)==len(existing) and len(found)<=1,'SECRET_STATE_DISAGREES')
+              if found:
+                  require(found[0].get('type')=='secret_text' and existing[0].get('type')=='secret_text','SECRET_TYPE')
+                  print('MEDIA_KEK_HEX already present; no overwrite. Metadata alone does not prove key value.',flush=True)
+              else:
+                  print('Verified exact candidate code and public configuration. No existing media or authority secrets.',flush=True)
+                  print('PUT_MEDIA_SECRET',flush=True)
+                  api('PUT','/secrets',{'name':'MEDIA_KEK_HEX','type':'secret_text','text':kek})
+                  print('PUT_MEDIA_SECRET_ACCEPTED',flush=True)
               del kek
-              result=api('GET','/secrets/MEDIA_KEK_HEX')
-              require(isinstance(result,dict) and result.get('name')=='MEDIA_KEK_HEX' and result.get('type')=='secret_text','SECRET_READBACK')
+              result=list_secrets()
+              require(len(result)==1 and result[0].get('type')=='secret_text','SECRET_READBACK')
               verify_code()
-              print('MEDIA_KEK_HEX installed; secret metadata and code verified. Authority secrets not provisioned; playback not activated.',flush=True)
+              print('MEDIA_KEK_HEX binding present; secret metadata and code verified. Authority secrets not provisioned; playback not activated.',flush=True)
           try:
               main()
           except Stop as e:
