@@ -24,6 +24,10 @@ _switch_source = Path(__file__).resolve().with_name('switch_verifier.py')
 if hashlib.sha256(_switch_source.read_bytes()).hexdigest() != '394cc3229364b20ee5b2bc281eaf24f3140207184db4045bb31ed127d19f5e92':
     raise RuntimeError('switch verifier source mismatch')
 from switch_verifier import verify_switch
+_tail_source = Path(__file__).resolve().with_name('tail_keyframes.py')
+if hashlib.sha256(_tail_source.read_bytes()).hexdigest() != 'af010543374a87b2d20fb179bb5e041afbc507add71457eb49cc0e8cab55f7f9':
+    raise RuntimeError('tail keyframe source mismatch')
+from tail_keyframes import terminal_gop
 from fractions import Fraction
 
 # height -> (video kbps, audio kbps, H.264 profile). Rungs above the source height are dropped (no upscaling).
@@ -196,6 +200,7 @@ def package(source, asset, output, keys, heights=None, segment_seconds=4, preset
         src_dur = float(info['format']['duration']); src_h = int(v[0]['height']); rate = output_rate(v[0]); fps = float(rate)
         if src_dur <= 0 or fps <= 0: raise ValueError('Unreadable source timing')
         rungs = plan(src_h, heights); seg = int(segment_seconds)
+        force_frames, max_gop = terminal_gop(rate, seg, src_dur, v[0].get('duration'))
         key = secrets.token_bytes(16)
         with tempfile.TemporaryDirectory(prefix='.tl-abr-', dir=output) as temp, tempfile.TemporaryDirectory(prefix='.tl-abrkey-', dir=keys) as kt:
             work = Path(temp); priv = Path(kt); raw = priv / 'media.key'; private_file(raw, key)
@@ -211,7 +216,7 @@ def package(source, asset, output, keys, heights=None, segment_seconds=4, preset
                      # rung bitrate: same ceiling, far smaller files for screen/board recordings (owner size request 2026-12-08).
                      *(['-b:v', f'{vk}k', '-maxrate', f'{int(vk * 1.1)}k', '-bufsize', f'{int(vk * 1.5)}k'] if crf is None else
                        ['-crf', str(int(crf)), '-maxrate', f'{vk}k', '-bufsize', f'{int(vk * 1.5)}k']),
-                     '-force_key_frames', f'expr:gte(t,n_forced*{seg})', '-sc_threshold', '0', '-g', str(max(1, round(fps * seg))),
+                     '-force_key_frames', force_frames, '-sc_threshold', '0', '-g', max_gop,
                      '-c:a', 'aac', '-b:a', f'{ak}k', '-ac', '2', '-ar', '48000',
                      '-f', 'hls', '-hls_time', str(seg), '-hls_playlist_type', 'vod', '-hls_flags', 'independent_segments',
                      '-hls_segment_filename', str(clear / f'{name}_%03d.ts'), str(clear / f'{name}.m3u8')])

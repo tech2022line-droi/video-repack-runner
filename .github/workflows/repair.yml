@@ -68,6 +68,7 @@ jobs:
           python3 tools/test_seek_verifier.py
           python3 tools/test_first_packet.py
           python3 tools/test_switch.py
+          python3 tools/test_tail_keyframes.py
       - name: Repair one selected asset
         env:
           TARGET_PREFIX: ${{ matrix.target }}
