@@ -33,7 +33,7 @@ jobs:
           prefixes = os.environ['TARGET_PREFIXES'].split(',')
           if not 1 <= len(prefixes) <= 9 or len(set(prefixes)) != len(prefixes) or any(not re.fullmatch(r'v-[0-9a-f]{10}', p) or p not in allowed for p in prefixes):
               raise SystemExit('Invalid or duplicate retry target')
-          for run_id in (48147417907, 48222112991):
+          for run_id in (48147417907, 48222112991, 48291764968):
               request = urllib.request.Request(f'https://api.github.com/repos/tech2022line-droi/video-repack-runner/actions/runs/{run_id}', headers={'Authorization': 'Bearer ' + os.environ['GH_TOKEN'], 'Accept': 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28'})
               with urllib.request.urlopen(request, timeout=30) as response:
                   run = json.load(response)
@@ -83,3 +83,29 @@ jobs:
           set -euo pipefail
           set +x
           python3 -u move_abr.py --only-prefix "$TARGET_PREFIX"
+
+  final_index:
+    name: Audit complete library and stage private index
+    if: github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && github.ref == 'refs/heads/main'
+    needs: [plan, repair]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Validate index tools before R2 access
+        run: |
+          set -euo pipefail
+          python3 -m unittest discover -s index -p 'test_*.py'
+          python3 -m pip install --quiet 'boto3>=1.36,<2'
+      - name: Verify all 354 receipts and stage immutable candidate
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          AWS_EC2_METADATA_DISABLED: 'true'
+        run: |
+          set -euo pipefail
+          set +x
+          python3 -u index/stage_verified_index.py
