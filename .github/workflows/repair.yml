@@ -1,0 +1,59 @@
+name: Repair only failed encrypted videos
+on:
+  workflow_dispatch:
+    inputs:
+      targets:
+        description: "Comma-separated exact failed asset prefixes from the completed run logs"
+        required: true
+        type: string
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: move-videos
+  cancel-in-progress: false
+jobs:
+  repair:
+    if: github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - name: Verify original run is finished and target list is valid
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET_PREFIXES: ${{ inputs.targets }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, re, urllib.request
+          prefixes = os.environ['TARGET_PREFIXES'].split(',')
+          if not 1 <= len(prefixes) <= 354 or len(set(prefixes)) != len(prefixes) or any(not re.fullmatch(r'v-[0-9a-f]{10}', p) for p in prefixes):
+              raise SystemExit('Invalid or duplicate retry target')
+          request = urllib.request.Request('https://api.github.com/repos/tech2022line-droi/video-repack-runner/actions/runs/48147417907', headers={'Authorization': 'Bearer ' + os.environ['GH_TOKEN'], 'Accept': 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28'})
+          with urllib.request.urlopen(request, timeout=30) as response:
+              run = json.load(response)
+          if run.get('id') != 48147417907 or run.get('status') != 'completed':
+              raise SystemExit('Original run is not finished; no media access')
+          print('Preflight passed; requested targets:', len(prefixes))
+          PY
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install existing media dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends ffmpeg
+          python3 -m pip install --quiet 'boto3>=1.36,<2' 'cryptography>=43,<47'
+      - name: Repair selected assets only
+        env:
+          TARGET_PREFIXES: ${{ inputs.targets }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          MEDIA_KEK_HEX: ${{ secrets.MEDIA_KEK_HEX }}
+          AWS_EC2_METADATA_DISABLED: 'true'
+        run: |
+          set -euo pipefail
+          set +x
+          python3 -u move_abr.py --only-prefix "$TARGET_PREFIXES"
