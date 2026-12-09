@@ -12,6 +12,7 @@ and an offline owner copy). Originals are never modified or deleted. Re-runs ski
 """
 import argparse, hashlib, json, os, re, secrets, subprocess, sys, tempfile, time
 from pathlib import Path
+from retry_targets import resolve_prefixes
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE / 'stage2'))
@@ -194,7 +195,9 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument('--shards', type=int, default=1); p.add_argument('--shard-index', type=int, default=0)
     p.add_argument('--limit', type=int, default=EXPECTED_COUNT); p.add_argument('--only', default='', help='comma list of source asset ids')
+    p.add_argument('--only-prefix', default='', help='comma list of exact log asset prefixes (unique match against verified catalog)')
     a = p.parse_args()
+    if a.only_prefix and (a.only or a.limit != EXPECTED_COUNT): p.error('--only-prefix cannot be combined with --only or --limit')
     os.umask(0o077)
     secret = os.environ.pop('MEDIA_KEK_HEX', '').strip()
     check(re.fullmatch(r'[0-9a-f]{64}', secret) is not None, 'MEDIA_KEK_HEX missing or not 64 lowercase hex')
@@ -203,6 +206,8 @@ def main():
     sel = shard(rows, a.shards, a.shard_index)
     if a.only:
         want = set(a.only.split(',')); sel = [r for r in rows if r['asset_id'] in want]; check(len(sel) == len(want), 'unknown --only id')
+    if a.only_prefix:
+        sel = resolve_prefixes(rows, a.only_prefix)
     sel = sel[:a.limit]
     temp = os.environ.get('RUNNER_TEMP') or tempfile.gettempdir()
     print('MOVE START: shard %d/%d, videos=%d, source_bytes=%d' % (a.shard_index, a.shards, len(sel), sum(r['source_bytes'] for r in sel)), flush=True)

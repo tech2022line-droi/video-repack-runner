@@ -32,11 +32,24 @@ def digest(p):
 def fingerprint(p):
     s = Path(p).stat(); return (s.st_size, s.st_mtime_ns, digest(p))
 
+def media_failure(cmd, returncode=None, timed_out=False):
+    # Never include arguments, stdout or stderr: they can contain keys or private paths.
+    if cmd[0] == 'ffprobe':
+        stage = 'seek-probe' if '-read_intervals' in cmd else 'probe'
+    elif cmd[0] == 'ffmpeg':
+        stage = 'switch-decode' if 'concat' in cmd else ('encode' if 'libx264' in cmd else 'decode')
+    else:
+        stage = 'media'
+    result = 'timeout' if timed_out else 'exit=' + str(int(returncode))
+    return 'Media command failed (' + stage + ', ' + result + '); source unchanged'
+
 def run(cmd, timeout=7200):
     try:
         r = subprocess.run(cmd, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
-    except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
-        raise ValueError('Media command failed; source unchanged') from None
+    except subprocess.CalledProcessError as e:
+        raise ValueError(media_failure(cmd, e.returncode)) from None
+    except subprocess.TimeoutExpired:
+        raise ValueError(media_failure(cmd, timed_out=True)) from None
     return r.stdout.decode('utf-8', errors='replace').strip()
 
 LOCAL = ['-allowed_extensions', 'ALL', '-protocol_whitelist', 'file,crypto,data']
