@@ -1,0 +1,94 @@
+name: Provision existing media key into isolated V2 Worker
+on:
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: techline-v2-key-provision
+  cancel-in-progress: false
+jobs:
+  transfer:
+    if: github.repository == 'tech2022line-droi/video-repack-runner' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify the exact deployed candidate and transfer its existing key without logging secrets
+        env:
+          CF_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CF_V2_TEMP_TOKEN: ${{ secrets.CF_V2_TEMP_TOKEN }}
+          MEDIA_KEK_HEX: ${{ secrets.MEDIA_KEK_HEX }}
+        shell: bash
+        run: |
+          set +x
+          python3 - <<'PY'
+          import hashlib, json, os, re, sys, urllib.request, urllib.error
+          from email.parser import BytesParser
+          from email.policy import default
+          class Stop(Exception): pass
+          def require(ok, code):
+              if not ok: raise Stop(code)
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, *args, **kwargs): return None
+          def main():
+              account=os.environ.pop('CF_ACCOUNT_ID','')
+              token=os.environ.pop('CF_V2_TEMP_TOKEN','')
+              kek=os.environ.pop('MEDIA_KEK_HEX','')
+              require(re.fullmatch(r'[a-f0-9]{32}',account) is not None,'ACCOUNT')
+              require(bool(token) and re.fullmatch(r'[a-f0-9]{64}',kek) is not None,'MISSING_OR_INVALID_SECRET')
+              opener=urllib.request.build_opener(NoRedirect())
+              base='https://api.cloudflare.com/client/v4/accounts/'+account+'/workers/scripts/techline-video-v2'
+              def request(method,path,payload=None):
+                  data=None if payload is None else json.dumps(payload,separators=(',',':')).encode()
+                  req=urllib.request.Request(base+path,data=data,method=method,headers={'Authorization':'Bearer '+token,'Content-Type':'application/json','Accept-Encoding':'identity'})
+                  try:
+                      with opener.open(req,timeout=30) as r:
+                          raw=r.read(3*1024*1024+1)
+                          require(len(raw)<=3*1024*1024,'RESPONSE_LIMIT')
+                          return r.headers.get('Content-Type',''),raw
+                  except urllib.error.HTTPError as e:
+                      raise Stop('API_HTTP_'+str(e.code)) from None
+              def api(method,path,payload=None):
+                  _,raw=request(method,path,payload)
+                  j=json.loads(raw)
+                  require(isinstance(j,dict) and j.get('success') is True,'API_REJECTED')
+                  return j.get('result')
+              pin='d7d1d884b5b52e92bd7606bb9ba8918c6eb659bf8c5bae616dd5988675776908'
+              def verify_code():
+                  ct,raw=request('GET','/content/v2')
+                  if ct.lower().startswith('multipart/'):
+                      msg=BytesParser(policy=default).parsebytes(b'Content-Type: '+ct.encode('ascii')+b'\r\nMIME-Version: 1.0\r\n\r\n'+raw)
+                      require(msg.is_multipart(),'CONTENT_FORMAT')
+                      parts=list(msg.iter_parts())
+                      modules=[p.get_payload(decode=True) for p in parts if p.get_content_type() in ('application/javascript','text/javascript','application/javascript+module')]
+                      require(len(modules)==1 and len(parts)==1,'UNEXPECTED_MODULES')
+                      raw=modules[0]
+                  require(hashlib.sha256(raw).hexdigest()==pin,'DEPLOYED_CODE_MISMATCH')
+              verify_code()
+              settings=api('GET','/settings')
+              bindings=settings.get('bindings') if isinstance(settings,dict) else None
+              require(isinstance(bindings,list) and all(isinstance(b,dict) for b in bindings),'SETTINGS_FORMAT')
+              def binding(n):
+                  a=[b for b in bindings if b.get('name')==n]
+                  require(len(a)==1,'BINDING_'+n)
+                  return a[0]
+              b=binding('VIDEOS')
+              require(b.get('type')=='r2_bucket' and b.get('bucket_name')=='techline-videos','R2_BINDING')
+              for n,v in [('VIDEO_INDEX_EXPECTED_COUNT','355'),('VIDEO_INDEX_SHA256','6b838875fab799181bd3ffc9a046fcafc21d439c209c9927c25e9c7b8d7da8a1'),('PARENT_ORIGINS','https://techlineacademy.online https://www.techlineacademy.online')]:
+                  b=binding(n)
+                  require(b.get('type')=='plain_text' and b.get('text')==v,'VARIABLE_'+n)
+              require(not any(b.get('name') in ('MEDIA_KEK_HEX','WEB_LINK_SECRET_V2','WEB_BRIDGE_SECRET') for b in bindings),'EXISTING_SECRET_OR_ACTIVE_CONFIG')
+              print('Verified exact candidate code and public configuration. No existing media or authority secrets.',flush=True)
+              api('PUT','/secrets',{'name':'MEDIA_KEK_HEX','type':'secret_text','text':kek})
+              del kek
+              result=api('GET','/secrets/MEDIA_KEK_HEX')
+              require(isinstance(result,dict) and result.get('name')=='MEDIA_KEK_HEX' and result.get('type')=='secret_text','SECRET_READBACK')
+              verify_code()
+              print('MEDIA_KEK_HEX installed; secret metadata and code verified. Authority secrets not provisioned; playback not activated.',flush=True)
+          try:
+              main()
+          except Stop as e:
+              print('TRANSFER STOP: '+str(e),flush=True)
+              sys.exit(1)
+          except Exception:
+              print('TRANSFER STOP: network or response validation failed',flush=True)
+              sys.exit(1)
+          PY
