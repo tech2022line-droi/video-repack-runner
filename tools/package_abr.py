@@ -20,6 +20,10 @@ if hashlib.sha256(_seek_source.read_bytes()).hexdigest() != '131d9891c57def3ce7f
     raise RuntimeError('seek verifier source mismatch')
 sys.path.insert(0, str(_seek_source.parent))
 from seek_verifier import verify_hls_seek
+_switch_source = Path(__file__).resolve().with_name('switch_verifier.py')
+if hashlib.sha256(_switch_source.read_bytes()).hexdigest() != '394cc3229364b20ee5b2bc281eaf24f3140207184db4045bb31ed127d19f5e92':
+    raise RuntimeError('switch verifier source mismatch')
+from switch_verifier import verify_switch
 from fractions import Fraction
 
 # height -> (video kbps, audio kbps, H.264 profile). Rungs above the source height are dropped (no upscaling).
@@ -262,22 +266,8 @@ def package(source, asset, output, keys, heights=None, segment_seconds=4, preset
         lock.unlink(missing_ok=True)
 
 def switch_check(work, variants, raw, uri):
-    """Player-independent switching proof: a playlist that changes rendition at EVERY segment boundary
-    (cycling through the ladder, each segment with its own key line) must decode with zero errors."""
-    if len(variants) < 2: return {'skipped': 'single rendition'}
-    per = [segment_ivs((work / f'{x["name"]}.m3u8').read_text(encoding='utf-8'), uri) for x in variants]
-    order = list(range(len(variants))) + list(range(len(variants) - 2, 0, -1))
-    # Each segment is opened as its own input (like a player re-initialising its demuxer on a level switch)
-    # through the crypto protocol with the key and THAT segment's playlist IV; -xerror fails on any bad packet.
-    key = raw.read_bytes().hex(); lines = ['ffconcat version 1.0']; path = []
-    for i in range(len(variants[0]['durations'])):
-        r = order[i % len(order)]; s, iv = per[r][i]; path.append(variants[r]['name'])
-        lines += [f"file 'crypto:{(work / s).as_posix()}'", f'option key {key}', f'option iv {iv.hex()}']
-    check = raw.parent / 'switch.ffconcat'; private_file(check, ('\n'.join(lines) + '\n').encode())
-    try: run(['ffmpeg', '-nostdin', '-v', 'error', '-xerror', '-f', 'concat', '-safe', '0', '-protocol_whitelist', 'file,crypto',
-              '-i', str(check), '-f', 'null', '-'])
-    finally: check.unlink(missing_ok=True)
-    return {'decoded': True, 'switches': sum(a != b for a, b in zip(path, path[1:])), 'path': path}
+    return verify_switch(work, variants, raw, uri, run, segment_ivs, private_file)
+
 
 def verify_output(asset_dir, report):
     """Integrity gate for publication/registry (A): exact file set, allowlisted names, sha256 + size of every
