@@ -23,24 +23,30 @@ jobs:
           chmod 0777 "$work/socket"
           rootpw="$(openssl rand -hex 24)"
           apppw="$(openssl rand -hex 24)"
-          docker pull mariadb:11.4
-          docker image inspect mariadb:11.4 --format '{{index .RepoDigests 0}}'
+          image='mariadb@sha256:221c31c85c2243416cd7067326bc803694243bcf1d1edd3e655bee3e3124a476'
+          docker pull "$image"
+          docker image inspect "$image" --format '{{index .RepoDigests 0}}'
           docker run --detach --name "$name" --network none \
             -e MARIADB_ROOT_PASSWORD="$rootpw" \
             -v "$work/socket:/run/mysqld" \
-            mariadb:11.4 --skip-networking --socket=/run/mysqld/mysqld.sock >/dev/null
+            "$image" --skip-networking --socket=/run/mysqld/mysqld.sock >/dev/null
           test "$(docker inspect -f '{{.HostConfig.NetworkMode}}' "$name")" = none
           test -z "$(docker port "$name")"
           ready=0
           for i in $(seq 1 60); do
-            if docker exec "$name" healthcheck.sh --connect --innodb_initialized >/dev/null 2>&1 &&
-               docker exec -e MYSQL_PWD="$rootpw" "$name" mariadb -uroot --protocol=socket -Nse 'SELECT 1' >/dev/null 2>&1; then
+            if docker exec "$name" sh -c 'test "$(cat /proc/1/comm)" = mariadbd' >/dev/null 2>&1 &&
+               docker exec -e MYSQL_PWD="$rootpw" "$name" mariadb -uroot --protocol=socket --socket=/run/mysqld/mysqld.sock -Nse 'SELECT 1' >/dev/null 2>&1; then
               ready=1
               break
             fi
             sleep 2
           done
-          test "$ready" = 1
+          if test "$ready" != 1; then
+            docker inspect -f '{{.State.Status}} {{.State.ExitCode}}' "$name"
+            docker logs --tail 30 "$name" 2>&1 | sed -E 's/[a-f0-9]{48}/[fixture-value-redacted]/g'
+            exit 1
+          fi
+          echo "MariaDB ready through local Unix socket"
           if ! php -r 'exit(extension_loaded("mysqli")?0:1);'; then
             sudo apt-get update -qq
             sudo apt-get install -y -qq php-mysql
