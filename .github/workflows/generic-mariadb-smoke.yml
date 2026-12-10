@@ -1,0 +1,96 @@
+name: Generic isolated MariaDB 11.4 and mysqli smoke
+on:
+  push:
+    branches:
+      - qa/mariadb11-4-isolated-smoke-20261210
+    paths:
+      - .github/workflows/generic-mariadb-smoke.yml
+permissions: {}
+jobs:
+  synthetic-only:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - name: Run real database with no network or production data
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          work="$(mktemp -d)"
+          name="synthetic-mariadb-$GITHUB_RUN_ID"
+          trap 'docker rm -f "$name" >/dev/null 2>&1 || true; rm -rf "$work"' EXIT
+          mkdir "$work/socket"
+          chmod 0777 "$work/socket"
+          rootpw="$(openssl rand -hex 24)"
+          apppw="$(openssl rand -hex 24)"
+          docker pull mariadb:11.4
+          docker image inspect mariadb:11.4 --format '{{index .RepoDigests 0}}'
+          docker run --detach --name "$name" --network none \
+            -e MARIADB_ROOT_PASSWORD="$rootpw" \
+            -v "$work/socket:/run/mysqld" \
+            mariadb:11.4 --skip-networking --socket=/run/mysqld/mysqld.sock >/dev/null
+          test "$(docker inspect -f '{{.HostConfig.NetworkMode}}' "$name")" = none
+          test -z "$(docker port "$name")"
+          ready=0
+          for i in $(seq 1 60); do
+            if docker exec "$name" healthcheck.sh --connect --innodb_initialized >/dev/null 2>&1 &&
+               docker exec -e MYSQL_PWD="$rootpw" "$name" mariadb -uroot --protocol=socket -Nse 'SELECT 1' >/dev/null 2>&1; then
+              ready=1
+              break
+            fi
+            sleep 2
+          done
+          test "$ready" = 1
+          if ! php -r 'exit(extension_loaded("mysqli")?0:1);'; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq php-mysql
+          fi
+          php -r 'exit(extension_loaded("mysqli")?0:1);'
+          test -S "$work/socket/mysqld.sock"
+          export LAB_SOCKET="$work/socket/mysqld.sock" LAB_ROOT_PASSWORD="$rootpw" LAB_APP_PASSWORD="$apppw"
+          cat >"$work/test.php" <<'PHP'
+          <?php
+          declare(strict_types=1);
+          mysqli_report(MYSQLI_REPORT_ERROR | MYSQLI_REPORT_STRICT);
+          $socket=getenv('LAB_SOCKET');$rootpw=getenv('LAB_ROOT_PASSWORD');$apppw=getenv('LAB_APP_PASSWORD');
+          if(!is_string($socket)||!preg_match('/\A[a-f0-9]{48}\z/D',$rootpw)||!preg_match('/\A[a-f0-9]{48}\z/D',$apppw))exit(2);
+          $root=new mysqli('localhost','root',$rootpw,'',0,$socket);
+          $version=$root->query('SELECT VERSION()')->fetch_row()[0];
+          if(!preg_match('/^11\.4\./',$version))throw new RuntimeException('Wrong engine');
+          $root->query('CREATE DATABASE synthetic_lab CHARACTER SET utf8mb4');
+          $root->query("CREATE USER 'synthetic_app'@'localhost' IDENTIFIED BY '".$apppw."'");
+          $root->query("GRANT SELECT,INSERT,UPDATE,DELETE ON synthetic_lab.* TO 'synthetic_app'@'localhost'");
+          $root->select_db('synthetic_lab');
+          $root->query('CREATE TABLE accounts (id INT PRIMARY KEY, device VARCHAR(64) NOT NULL, active TINYINT NOT NULL) ENGINE=InnoDB');
+          $root->query('CREATE TABLE sessions (id INT PRIMARY KEY, account_id INT NOT NULL, sk VARCHAR(64) NOT NULL, closed_at BIGINT NULL) ENGINE=InnoDB');
+          $root->query('CREATE TABLE grants (binding VARCHAR(64) PRIMARY KEY, account_id INT NOT NULL, expires BIGINT NOT NULL, sid INT NOT NULL, sk VARCHAR(64) NOT NULL, device VARCHAR(64) NOT NULL, revoked TINYINT DEFAULT 0) ENGINE=InnoDB');
+          $root->query("INSERT INTO accounts VALUES(1,'Device-A',1)");
+          $root->query("INSERT INTO sessions VALUES(10,1,'Session-A',NULL)");
+          $root->close();
+          $db=new mysqli('localhost','synthetic_app',$apppw,'synthetic_lab',0,$socket);
+          unset($rootpw,$apppw);
+          $checks=[];
+          function check(bool $ok,string $label):void{global $checks;if(!$ok)throw new RuntimeException('FAIL '.$label);$checks[]=$label;echo "PASS $label\n";}
+          function countGrants(mysqli $db):int{return (int)$db->query('SELECT COUNT(*) FROM grants')->fetch_row()[0];}
+          function insertGrant(mysqli $db):void{$s=$db->prepare('INSERT INTO grants(binding,account_id,expires,sid,sk,device) VALUES(?,?,?,?,?,?)');$binding='fixture';$id=1;$expiry=2000000000000;$sid=10;$sk='Session-A';$device='Device-A';$s->bind_param('siiiss',$binding,$id,$expiry,$sid,$sk,$device);$s->execute();$s->close();}
+          function active(mysqli $db):bool{$q=$db->query("SELECT g.binding FROM grants g JOIN accounts a ON a.id=g.account_id JOIN sessions s ON s.id=g.sid AND s.account_id=g.account_id AND BINARY s.sk=BINARY g.sk WHERE g.binding='fixture' AND g.revoked=0 AND g.expires>1000000000000 AND s.closed_at IS NULL AND BINARY a.device=BINARY g.device AND a.active=1");return $q->num_rows===1;}
+          check(extension_loaded('mysqli'),'real mysqli driver');
+          check(str_starts_with($version,'11.4.'),'MariaDB 11.4 engine');
+          check((int)$db->query('SELECT @@skip_networking')->fetch_row()[0]===1,'network disabled');
+          $db->begin_transaction();$db->query('SELECT id FROM accounts WHERE id=1 FOR UPDATE');insertGrant($db);check(countGrants($db)===1,'prepared six field insert');$db->rollback();check(countGrants($db)===0,'transaction rollback');
+          $db->begin_transaction();$db->query('SELECT id FROM accounts WHERE id=1 FOR UPDATE');insertGrant($db);$db->commit();check(active($db),'commit and joined grant');
+          $db->query("UPDATE accounts SET device='device-a' WHERE id=1");check(!active($db),'binary device mismatch');$db->query("UPDATE accounts SET device='Device-A' WHERE id=1");
+          $db->query("UPDATE sessions SET sk='session-a' WHERE id=10");check(!active($db),'binary session mismatch');$db->query("UPDATE sessions SET sk='Session-A' WHERE id=10");
+          $db->query('UPDATE sessions SET closed_at=1 WHERE id=10');check(!active($db),'closed session denied');$db->query('UPDATE sessions SET closed_at=NULL WHERE id=10');
+          $db->query('UPDATE grants SET expires=1');check(!active($db),'expired denied');$db->query('UPDATE grants SET expires=2000000000000');
+          $db->query('UPDATE grants SET revoked=1');check(!active($db),'revoked denied');$db->query('UPDATE grants SET revoked=0');
+          $db->query('UPDATE accounts SET active=0');check(!active($db),'inactive account denied');$db->query('UPDATE accounts SET active=1');
+          $duplicate=false;try{insertGrant($db);}catch(mysqli_sql_exception $e){$duplicate=$e->getCode()===1062;}check($duplicate,'unique binding');
+          $db->query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ');$db->query('START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY');
+          $denied=false;try{$db->query('UPDATE grants SET revoked=1');}catch(mysqli_sql_exception $e){$denied=true;}finally{$db->rollback();}
+          check($denied&&active($db),'read only transaction denies write');
+          $denied=false;try{$db->query('SELECT User FROM mysql.user');}catch(mysqli_sql_exception $e){$denied=true;}check($denied,'application account limited');
+          check(count($checks)===15,'fifteen checks before summary');
+          echo 'RESULT checks='.count($checks).' server='.$version.' php='.PHP_VERSION." synthetic_only=true\n";
+          PHP
+          php -d display_errors=0 -d log_errors=0 "$work/test.php"
