@@ -1,0 +1,77 @@
+name: Official MariaDB portable runtime (generic non-root probe)
+on:
+  push:
+    branches:
+      - qa/mariadb-portable-runtime-20261210
+    paths:
+      - .github/workflows/portable-mariadb-runtime.yml
+permissions: {}
+jobs:
+  portable:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - name: Verify publisher archive and run a private non-root instance
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          test "$(id -u)" -ne 0
+          tmp="$(mktemp -d /tmp/mdb-portable.XXXXXXXX)"
+          pid=""
+          cleanup() {
+            if [[ -n "$pid" ]]; then
+              kill "$pid" 2>/dev/null || true
+              wait "$pid" 2>/dev/null || true
+            fi
+            rm -rf -- "$tmp"
+          }
+          trap cleanup EXIT
+          archive=mariadb-11.4.14-linux-systemd-x86_64.tar.gz
+          url="https://mirror.fi.ossplanet.net/mariadb/mariadb-11.4.14/bintar-linux-systemd-x86_64/$archive"
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 180 --max-filesize 360000000 -o "$tmp/$archive" "$url"
+          test "$(stat -c %s "$tmp/$archive")" = 359741460
+          printf '%s  %s\n' 6fa13ea11d07a53ae4795c8c3736dc5aa99c2ef22ece754cff07363dc1faba0d "$tmp/$archive" | sha256sum -c
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 30 --max-filesize 16384 -o "$tmp/$archive.asc" "$url.asc"
+          printf '%s  %s\n' 36a0774832eda1f3dd270aabb2dd71782a1600ff0e9c9459b5d74385126f1d04 "$tmp/$archive.asc" | sha256sum -c
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 30 --max-filesize 131072 -o "$tmp/key.asc" https://mariadb.org/mariadb_release_signing_key.asc
+          export GNUPGHOME="$tmp/gnupg"
+          mkdir -m700 "$GNUPGHOME"
+          gpg --batch --import "$tmp/key.asc" >/dev/null 2>&1
+          gpg --batch --status-fd=1 --verify "$tmp/$archive.asc" "$tmp/$archive" >"$tmp/signature-status" 2>/dev/null
+          grep -Eq '^\[GNUPG:\] VALIDSIG .*177F4010FE56CA3336300305F1656F24C74CD1D8( |$)' "$tmp/signature-status"
+          echo 'ARCHIVE_HASH_AND_PUBLISHER_SIGNATURE_PASS'
+          mkdir -m700 "$tmp/binroot" "$tmp/db"
+          tar --extract --gzip --file "$tmp/$archive" --directory "$tmp/binroot" --no-same-owner --no-same-permissions --strip-components=1
+          base="$tmp/binroot"
+          server="$base/bin/mariadbd"
+          client="$base/bin/mariadb"
+          install="$base/scripts/mariadb-install-db"
+          test -x "$server" && test -x "$client" && test -x "$install"
+          "$server" --no-defaults --version
+          "$client" --no-defaults --version
+          "$install" --no-defaults --basedir="$base" --datadir="$tmp/db" --auth-root-authentication-method=normal --skip-test-db >"$tmp/init.log" 2>&1
+          sock="$tmp/db.sock"
+          "$server" --no-defaults --basedir="$base" --datadir="$tmp/db" --socket="$sock" --pid-file="$tmp/db.pid" --log-error="$tmp/db.log" --skip-networking --skip-log-bin --innodb-buffer-pool-size=64M --max-connections=10 > /dev/null 2>&1 &
+          pid="$!"
+          ready=0
+          for i in $(seq 1 80); do
+            kill -0 "$pid"
+            if [[ -S "$sock" ]] && "$client" --no-defaults --protocol=SOCKET --socket="$sock" -uroot --connect-timeout=2 -NBe 'SELECT 1' > /dev/null 2>&1; then
+              ready=1
+              break
+            fi
+            sleep .25
+          done
+          test "$ready" = 1
+          IFS=$'\t' read -r data socket offline ver < <("$client" --no-defaults --protocol=SOCKET --socket="$sock" -uroot -NBe 'SELECT @@datadir,@@socket,@@skip_networking,VERSION()')
+          test "${data%/}" = "$tmp/db"
+          test "$socket" = "$sock"
+          test "$offline" = 1
+          [[ "$ver" == 11.4.14-MariaDB* ]]
+          "$client" --no-defaults --protocol=SOCKET --socket="$sock" -uroot -e 'CREATE DATABASE disposable_probe; USE disposable_probe; CREATE TABLE probe(n INT PRIMARY KEY); INSERT INTO probe VALUES(7);'
+          test "$("$client" --no-defaults --protocol=SOCKET --socket="$sock" -uroot -NBe 'SELECT n FROM disposable_probe.probe')" = 7
+          kill "$pid"
+          wait "$pid"
+          pid=""
+          printf 'PORTABLE_RUNTIME_PASS version=%s nonroot=true no_system_install=true socket_only=true publisher_verified=true stopped=true\n' "$ver"
