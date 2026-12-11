@@ -109,8 +109,14 @@ async function main() {
     finally{await reader.cancel();reader.releaseLock();}
     const data=JSON.parse(Buffer.concat(chunks,size));must(data.success===true && data.result,'API_ENVELOPE');return data.result;
   }
-  if(process.argv[2]==='probe'){await inspect(api);console.log('OWNER347_RENEWAL_READONLY_OK');return;}
-  must(process.argv[2]==='renew','RUN_MODE');
-  await renew(api,OFFER_B64,OFFER_PIN,line=>console.log(line));
+  // Upload already accepted on run 48828540964. Never repeat the POST.
+  must(process.argv[2]==='probe','UPLOAD_ALREADY_ACCEPTED_USE_PROBE');
+  const offer=readOffer(OFFER_B64,OFFER_PIN);
+  const receipt={"schema":"tl-rotation-finish-v1","rotation_id":"20261211-owner347-authority-begin-6035","candidate_sha256":"16e21a77bd0723cdc495aa5ea44300084346e74a8995e2f7bb76e33fc791f8dc","prior_version":"e3c37a3b-741e-44d0-b0ff-f76fb63c4de9","expires_at":1797021652,"begin_sha256":"6f06bdc566de8af62a6afc61d72661d9ad0bf0fd086ca4739afec7554c851731","inactive_version":"1266bed1-faf8-499d-b747-c05b2e143feb","host_public":"MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEHWDgSPidvspI9gsxALk7QtQ2sgzLWU16UzeK/z0v+mqsjsmXVUXvxbtIPPjja+oXQ3BeA2ZYOnw8AIIiWTpb2Q==","worker_public":"MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEGb10NJ3bxj2Y/yMgKaB6+rVFg4Avc7ThpYbLhk/GxU58XRpOxQMcPqZI8iZox9skIPwmLLB4dYkmw5ghn1npkA==","proofs":{"link":"b37574c1d28c2a554a7de76d2dc32ec14772ab51abb700e724bcea3c3e217726","bridge":"c2873c6d2b27c88d1501eafadd0733dcb07acb94b430088cf7a75c4b95c82956"}};
+  must(receipt.rotation_id===offer.v.rotation_id && receipt.candidate_sha256===offer.v.candidate_sha256 && receipt.prior_version===offer.v.prior_version && receipt.expires_at===offer.v.expires_at && receipt.begin_sha256===offer.v.begin_sha256 && receipt.host_public===offer.v.host_public,'RECOVERY_TRANSCRIPT_DRIFT');
+  const readOnly=(kind,path,method='GET')=>{must(method==='GET','RECOVERY_READ_ONLY');return api(kind,path,'GET');};
+  await inspect(readOnly,receipt.inactive_version);
+  must(now()<offer.v.expires_at,'RECOVERY_EXPIRED');
+  console.log('INACTIVE_AUTHORITY_RECEIPT='+JSON.stringify(receipt));
 }
 if(process.argv[1] && import.meta.url===pathToFileURL(process.argv[1]).href)main().catch(e=>{console.error('OWNER347_RENEWAL_STOP: '+(/^[A-Z0-9_]{3,100}$/.test(e?.message??'')?e.message:'BOUNDARY_OR_TRANSPORT'));process.exitCode=1;});
