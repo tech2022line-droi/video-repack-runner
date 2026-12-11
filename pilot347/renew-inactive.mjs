@@ -57,6 +57,8 @@ export async function inspect(api, source=C.staged) {
   verifyActive(active);
   must(list?.items?.[0]?.id===source && source!==C.prior,'LATEST_DRIFT');
   must(prior.id===C.prior && dateOnly(cfg.compatibility_date) && dateOnly(staged.compatibility_date) && flags(cfg.compatibility_flags)!==null && flags(cfg.compatibility_flags)===flags(staged.compatibility_flags),'COMPATIBILITY_DRIFT');
+  const count = v => Array.isArray(v) ? v.length : 'missing';
+  console.log('BINDING_COUNTS settings='+count(cfg.bindings)+' prior='+count(prior.resources?.bindings)+' staged='+count(staged.bindings));
   checkBindings(cfg.bindings,false); checkBindings(prior.resources?.bindings,false); checkBindings(staged.bindings,true);
   const module=verifiedModule(staged,source);
   return {module,compatibility_date:'2026-12-09',compatibility_flags:cfg.compatibility_flags??[]};
