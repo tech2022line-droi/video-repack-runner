@@ -19,6 +19,8 @@ jobs:
           AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           AWS_DEFAULT_REGION: auto
           AWS_MAX_ATTEMPTS: '1'
+          AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+          AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
           AWS_EC2_METADATA_DISABLED: 'true'
         run: |
           python3 - <<'PY'
@@ -75,15 +77,25 @@ jobs:
               try:
                   with tempfile.TemporaryDirectory() as tmp:
                       dest = pathlib.Path(tmp) / 'index.json'
+                      config = pathlib.Path(tmp) / 'aws-config'
+                      config.write_text('[default]\ns3 =\n    addressing_style = path\n')
+                      env = dict(os.environ, AWS_CONFIG_FILE=str(config))
                       checked = subprocess.run(
                           ['aws', 's3api', 'get-object', '--endpoint-url',
                            f'https://{account}.r2.cloudflarestorage.com', '--bucket', 'techline-videos',
                            '--key', f'abr-move/v1/index-candidates/{index_pin}.json',
                            '--no-cli-pager', '--cli-connect-timeout', '10', '--cli-read-timeout', '15', str(dest)],
-                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                          timeout=30
+                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                          env=env, timeout=30
                       )
-                      if checked.returncode == 0 and 0 < dest.stat().st_size <= 2097152:
+                      if checked.returncode:
+                          message = checked.stderr
+                          categories = (b'AccessDenied', b'InvalidAccessKeyId', b'SignatureDoesNotMatch',
+                                        b'NoSuchKey', b'NoSuchBucket', b'InvalidRequest')
+                          category = next((name.decode() for name in categories
+                                           if b'(' + name + b')' in message), 'client or transport failure')
+                          print('Pinned R2 object read failed:', category, flush=True)
+                      elif 0 < dest.stat().st_size <= 2097152:
                           r2_ok = hashlib.sha256(dest.read_bytes()).hexdigest() == index_pin
               except (OSError, subprocess.SubprocessError):
                   pass
