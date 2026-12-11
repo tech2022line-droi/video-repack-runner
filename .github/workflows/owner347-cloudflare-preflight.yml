@@ -1,0 +1,93 @@
+name: Verify existing Cloudflare access for owner 347
+on:
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: techline-v2-key-provision
+  cancel-in-progress: false
+jobs:
+  verify:
+    if: github.repository == 'tech2022line-droi/video-repack-runner' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Read Worker rollback state and pinned R2 index without exposing credentials
+        env:
+          CF_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CF_V2_TEMP_TOKEN: ${{ secrets.CF_V2_TEMP_TOKEN }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          AWS_MAX_ATTEMPTS: '1'
+          AWS_EC2_METADATA_DISABLED: 'true'
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib, re, subprocess, tempfile
+          from urllib.error import HTTPError
+          from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+          class NoRedirect(HTTPRedirectHandler):
+              def redirect_request(self, *args, **kwargs):
+                  return None
+
+          account = os.environ.get('CF_ACCOUNT_ID', '')
+          token = os.environ.pop('CF_V2_TEMP_TOKEN', '')
+          if not re.fullmatch('[a-f0-9]{32}', account):
+              raise SystemExit('Cloudflare account configuration unavailable')
+          root = f'https://api.cloudflare.com/client/v4/accounts/{account}/workers/scripts/techline-video-v2'
+          opener = build_opener(NoRedirect())
+          index_pin = '6b838875fab799181bd3ffc9a046fcafc21d439c209c9927c25e9c7b8d7da8a1'
+          rollback = 'e3c37a3b-741e-44d0-b0ff-f76fb63c4de9'
+
+          def worker(path):
+              req = Request(root + path, headers={'Authorization': 'Bearer ' + token}, method='GET')
+              with opener.open(req, timeout=15) as response:
+                  result = json.loads(response.read(1048576))
+              if result.get('success') is not True:
+                  raise ValueError('API response rejected')
+              return result['result']
+
+          worker_ok = False
+          if token:
+              try:
+                  deployments = worker('/deployments')['deployments']
+                  versions = deployments[0]['versions']
+                  bindings = {b['name']: b for b in worker('/settings')['bindings']}
+                  worker_ok = (
+                      len(versions) == 1 and versions[0]['version_id'] == rollback
+                      and versions[0]['percentage'] == 100
+                      and bindings['VIDEOS'].get('bucket_name') == 'techline-videos'
+                      and bindings['VIDEO_INDEX_EXPECTED_COUNT'].get('text') == '355'
+                      and bindings['VIDEO_INDEX_SHA256'].get('text') == index_pin
+                      and all(bindings[name]['type'] == 'secret_text'
+                              for name in ('MEDIA_KEK_HEX','WEB_BRIDGE_SECRET','WEB_LINK_SECRET_V2'))
+                  )
+                  print('Worker read succeeded; rollback and binding checks:', worker_ok, flush=True)
+              except HTTPError as exc:
+                  print('Worker read failed, HTTP', exc.code, flush=True)
+              except (OSError, ValueError, IndexError, KeyError, TypeError):
+                  print('Worker rollback or binding response requires review', flush=True)
+          else:
+              print('Existing Worker token unavailable', flush=True)
+
+          r2_ok = False
+          if os.environ.get('AWS_ACCESS_KEY_ID') and os.environ.get('AWS_SECRET_ACCESS_KEY'):
+              try:
+                  with tempfile.TemporaryDirectory() as tmp:
+                      dest = pathlib.Path(tmp) / 'index.json'
+                      checked = subprocess.run(
+                          ['aws', 's3api', 'get-object', '--endpoint-url',
+                           f'https://{account}.r2.cloudflarestorage.com', '--bucket', 'techline-videos',
+                           '--key', f'abr-move/v1/index-candidates/{index_pin}.json',
+                           '--no-cli-pager', '--cli-connect-timeout', '10', '--cli-read-timeout', '15', str(dest)],
+                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                          timeout=30
+                      )
+                      if checked.returncode == 0 and 0 < dest.stat().st_size <= 2097152:
+                          r2_ok = hashlib.sha256(dest.read_bytes()).hexdigest() == index_pin
+              except (OSError, subprocess.SubprocessError):
+                  pass
+          print('Pinned R2 index read and SHA-256 verified:', r2_ok, flush=True)
+          if not (worker_ok and r2_ok):
+              raise SystemExit(1)
+          PY
