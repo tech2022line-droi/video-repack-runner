@@ -15,8 +15,8 @@ jobs:
         env:
           CF_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           CF_V2_TEMP_TOKEN: ${{ secrets.CF_V2_TEMP_TOKEN }}
-          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_READ_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_READ_SECRET_ACCESS_KEY }}
           AWS_DEFAULT_REGION: auto
           AWS_MAX_ATTEMPTS: '1'
           AWS_REQUEST_CHECKSUM_CALCULATION: when_required
