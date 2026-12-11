@@ -1,0 +1,32 @@
+name: Renew inactive Worker - owner 347
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Read-only probe or pinned inactive renewal
+        required: true
+        default: probe
+        type: choice
+        options:
+          - probe
+          - renew
+permissions:
+  contents: read
+concurrency:
+  group: techline-v2-key-provision
+  cancel-in-progress: false
+jobs:
+  renew:
+    if: github.repository == 'tech2022line-droi/video-repack-runner' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Verify exact candidate and renew only an inactive version
+        env:
+          MODE: ${{ inputs.mode }}
+          CF_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CF_V2_TEMP_TOKEN: ${{ secrets.CF_V2_TEMP_TOKEN }}
+        run: node pilot347/renew-inactive.mjs "$MODE"
