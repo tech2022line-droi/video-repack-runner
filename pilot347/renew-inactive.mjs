@@ -3,8 +3,8 @@ import { pathToFileURL } from 'node:url';
 
 // Only the previously reviewed owner347 candidate may be renewed. No deployment API is used.
 export const C = Object.freeze({worker:'techline-video-v2', prior:'e3c37a3b-741e-44d0-b0ff-f76fb63c4de9', staged:'3e55febe-629e-4e48-9974-586d2f4da5e7', index:'6b838875fab799181bd3ffc9a046fcafc21d439c209c9927c25e9c7b8d7da8a1', code:'16e21a77bd0723cdc495aa5ea44300084346e74a8995e2f7bb76e33fc791f8dc', codeBytes:666042, rotation:'20261211-owner347-authority-begin-6033', host:'https://techlineacademy.online', origin:'https://techline-video-v2.tech-2022-line.workers.dev'});
-const OFFER_PIN = null; // Set only from the verified fresh host receipt.
-const OFFER_B64 = null;
+const OFFER_PIN = '0136b02728474882b808dc69d347c59fe2701d2105ae79849f9daa8427b4ff3a'; // Set only from the verified fresh host receipt.
+const OFFER_B64 = 'eyJhY3RpdmF0aW9uX2F1dGhvcml6ZWQiOmZhbHNlLCJiZWdpbl9zaGEyNTYiOiJhYzM5OTc2ODYxYjA4MDhiZDBjZjgyYTVjZDg2MzUxZWJkYTcxZjIxNzg4MTFjMGJjOGRmNzMxNDAyNDg0MDU2IiwiY2FuZGlkYXRlX3NoYTI1NiI6IjE2ZTIxYTc3YmQwNzIzY2RjNDk1YWE1ZWE0NDMwMDA4NDM0NmU3NGE4OTk1ZTJmN2JiNzZlMzNmYzc5MWY4ZGMiLCJleHBpcmVzX2F0IjoxNzk3MDA0ODI1LCJob3N0X3B1YmxpYyI6Ik1Ga3dFd1lIS29aSXpqMENBUVlJS29aSXpqMERBUWNEUWdBRW1sWWdIWUtFVGlYd1RzSVVJdnpWVDg4dDBiWUlaWFh1dDNRbWVJN0t6QkovNFB4czdrMXRyWTNLTUxCMG15NlUyNVJlT241WVlScENiRzVaUk9BN2JBPT0iLCJwcmlvcl92ZXJzaW9uIjoiZTNjMzdhM2ItNzQxZS00NGQwLWIwZmYtZjc2ZmI2M2M0ZGU5Iiwicm90YXRpb25faWQiOiIyMDI2MTIxMS1vd25lcjM0Ny1hdXRob3JpdHktYmVnaW4tNjAzMyIsInN0YXR1cyI6Imhvc3RfcHVibGljX3ByZXBhcmVkIn0=';
 const sha = v => createHash('sha256').update(v).digest('hex');
 const must = (v, label) => { if (!v) throw new Error(label); };
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
