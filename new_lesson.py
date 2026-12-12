@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 import re
+import subprocess
 import sys
 import tempfile
 import time
@@ -66,6 +67,39 @@ def publish(s3, video_id, asset):
     raise RuntimeError("index contention")
 
 
+def packager_input(s3, row, temp):
+    """Return the row to package. The packager needs one video, one audio and a constant frame rate;
+    silent clips, phone or screen recordings and low resolutions are converted to that first."""
+    with tempfile.TemporaryDirectory(prefix="tl-fix-", dir=temp) as folder:
+        source, fixed = os.path.join(folder, "in.mp4"), os.path.join(folder, "out.mp4")
+        move.download(s3, row, move.Path(source))
+        probe = subprocess.run(["ffprobe", "-v", "error", "-show_entries",
+                                "stream=codec_type,height,r_frame_rate,avg_frame_rate", "-of", "json", source],
+                               check=True, capture_output=True)
+        streams = json.loads(probe.stdout)["streams"]
+        video = [item for item in streams if item["codec_type"] == "video"]
+        audio = [item for item in streams if item["codec_type"] == "audio"]
+        move.check(video, "no video stream")
+        steady = video[0]["r_frame_rate"] == video[0]["avg_frame_rate"]
+        tall = video[0]["height"] >= 720  # two quality levels need a 720p source
+        if steady and tall and len(streams) == 2 and len(audio) == 1:
+            return row
+        top, bottom = (int(part) for part in video[0]["avg_frame_rate"].split("/"))
+        rate = 60 if bottom and top / bottom > 45 else 30 if bottom and top / bottom > 27 else 25
+        command = ["ffmpeg", "-nostdin", "-v", "error", "-i", source]
+        if not audio:
+            command += ["-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo"]
+        command += ["-map", "0:v:0", "-map", "0:a:0" if audio else "1:a:0", "-shortest",
+                    "-vf", "fps=%d" % rate + ("" if tall else ",scale=-2:720"), "-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
+                    "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "160k", fixed]
+        subprocess.run(command, check=True, capture_output=True)
+        key = PREFIX + row["asset_id"] + "/fixed.mp4"
+        digest, size = move.sha_file(move.Path(fixed)), os.path.getsize(fixed)
+        with open(fixed, "rb") as body:
+            s3.put_object(Bucket=move.BUCKET, Key=key, Body=body, ContentLength=size, ContentType="video/mp4")
+        return dict(row, object_key=key, source_bytes=size, sha256=digest)
+
+
 def process_upload(s3, asset, kek, temp):
     move.check(move.ASSET.fullmatch(asset), "invalid asset")
     base = PREFIX + asset
@@ -98,7 +132,8 @@ def process_upload(s3, asset, kek, temp):
         body.close()
     move.check(observed == size, "source truncated")
     row = dict(asset_id=asset, video_id=video_id, object_key=source, source_bytes=size, sha256=digest.hexdigest())
-    move.process(s3, row, kek, temp)
+    if move.get_small(s3, move.RECEIPT_PREFIX + asset + ".json", 4 << 20, missing_ok=True) is None:
+        move.process(s3, packager_input(s3, row, temp), kek, temp)
     receipt = json.loads(move.get_small(s3, move.RECEIPT_PREFIX + asset + ".json", 4 << 20))
     move.check(receipt["video_id"] == video_id and receipt["source_asset_id"] == asset, "receipt identity")
     publish(s3, video_id, asset)
