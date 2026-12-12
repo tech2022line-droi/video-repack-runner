@@ -1,0 +1,125 @@
+"""Package a new admin upload using the existing move_abr pipeline."""
+import hashlib
+import json
+import os
+import re
+import sys
+import tempfile
+import time
+import uuid
+
+import move_abr as move
+
+INDEX = "abr-move/v1/video-index.json"
+INDEX_LIMIT = 1 << 20
+PREFIX = "admin-upload/v1/"
+VIDEO_ID = re.compile(r"[0-9a-f]{32}\Z")
+
+
+def read_index(s3):
+    response = s3.get_object(Bucket=move.BUCKET, Key=INDEX)
+    body = response["Body"]
+    try:
+        size = response["ContentLength"]
+        move.check(0 < size <= INDEX_LIMIT, "index size")
+        raw = body.read(INDEX_LIMIT + 1)
+        move.check(len(raw) == size, "index length")
+    finally:
+        body.close()
+    value = json.loads(raw)
+    move.check(value.get("schema") == "tl-abr-move-index-v1" and isinstance(value.get("videos"), dict)
+               and all(VIDEO_ID.fullmatch(key) and isinstance(asset, str) and move.ASSET.fullmatch(asset)
+                       for key, asset in value["videos"].items()), "index format")
+    return response["ETag"], raw, value
+
+
+def store_json(s3, key, raw, **condition):
+    return s3.put_object(Bucket=move.BUCKET, Key=key, Body=raw, ContentLength=len(raw),
+                         ContentType="application/json", CacheControl="private, no-store", **condition)
+
+
+def publish(s3, video_id, asset):
+    for attempt in range(10):
+        etag, raw, value = read_index(s3)
+        existing = value["videos"].get(video_id)
+        if existing == asset:
+            return
+        move.check(existing is None, "video id collision")
+        value["videos"][video_id] = asset
+        updated = move.canonical(value)
+        move.check(len(updated) <= INDEX_LIMIT, "index capacity")
+        backup = "abr-move/v1/index-backups/" + uuid.uuid4().hex + ".json"
+        store_json(s3, backup, raw, IfNoneMatch="*")
+        move.check(move.get_small(s3, backup, INDEX_LIMIT) == raw, "index backup readback")
+        try:
+            store_json(s3, INDEX, updated, IfMatch=etag)
+        except Exception as error:
+            response = getattr(error, "response", {})
+            code = response.get("Error", {}).get("Code")
+            if code not in ("PreconditionFailed", "ConditionalRequestConflict", "412", "409"):
+                raise
+            time.sleep(min(0.05 * 2 ** attempt, 1))
+            continue
+        _, _, observed = read_index(s3)
+        move.check(observed["videos"].get(video_id) == asset, "index readback")
+        return
+    raise RuntimeError("index contention")
+
+
+def process_upload(s3, asset, kek, temp):
+    move.check(move.ASSET.fullmatch(asset), "invalid asset")
+    base = PREFIX + asset
+    job = json.loads(move.get_small(s3, base + "/job.json", 4096))
+    video_id = "ad601d00" + asset[2:26]
+    size = job["size"]
+    move.check(job["schema"] == "tl-admin-upload-v1" and job["videoId"] == video_id
+               and type(size) is int and 0 < size <= 2 * 1024 ** 3, "invalid upload job")
+    _, _, index = read_index(s3)
+    move.check(index["videos"].get(video_id) in (None, asset), "video id collision")
+    if index["videos"].get(video_id) == asset:
+        return
+
+    source = base + "/source.mp4"
+    response = s3.get_object(Bucket=move.BUCKET, Key=source)
+    body = response["Body"]
+    digest = hashlib.sha256()
+    observed = 0
+    try:
+        move.check(response["ContentLength"] == size, "source size")
+        header = body.read(12)
+        move.check(len(header) == 12 and header[4:8] == b"ftyp", "MP4 required")
+        digest.update(header)
+        observed = len(header)
+        for block in body.iter_chunks(chunk_size=1 << 20):
+            observed += len(block)
+            move.check(observed <= size, "source overflow")
+            digest.update(block)
+    finally:
+        body.close()
+    move.check(observed == size, "source truncated")
+    row = dict(asset_id=asset, video_id=video_id, object_key=source, source_bytes=size, sha256=digest.hexdigest())
+    move.process(s3, row, kek, temp)
+    receipt = json.loads(move.get_small(s3, move.RECEIPT_PREFIX + asset + ".json", 4 << 20))
+    move.check(receipt["video_id"] == video_id and receipt["source_asset_id"] == asset, "receipt identity")
+    publish(s3, video_id, asset)
+
+
+def main():
+    os.umask(0o077)
+    secret = os.environ.pop("MEDIA_KEK_HEX", "")
+    move.check(move.HEX64.fullmatch(secret), "KEK format")
+    kek = bytes.fromhex(secret)
+    del secret
+    s3 = move.client()
+    for name in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "CLOUDFLARE_ACCOUNT_ID"):
+        os.environ.pop(name, None)
+    process_upload(s3, os.environ["UPLOAD_ASSET"], kek, os.environ.get("RUNNER_TEMP") or tempfile.gettempdir())
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception:
+        print("Lesson publication failed.", file=sys.stderr)
+        sys.exit(1)
+    print("Lesson publication complete.")

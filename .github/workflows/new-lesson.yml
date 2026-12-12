@@ -1,0 +1,35 @@
+name: Publish one new lesson
+on:
+  workflow_dispatch:
+    inputs:
+      asset:
+        required: true
+        type: string
+permissions:
+  contents: read
+concurrency:
+  group: new-lesson-${{ inputs.asset }}
+  cancel-in-progress: false
+jobs:
+  publish:
+    if: github.actor == github.repository_owner && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install the existing packager dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends ffmpeg
+          python3 -m pip install --quiet 'boto3>=1.36,<2' 'cryptography>=43,<47'
+      - name: Verify and publish
+        env:
+          UPLOAD_ASSET: ${{ inputs.asset }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          MEDIA_KEK_HEX: ${{ secrets.MEDIA_KEK_HEX }}
+          AWS_EC2_METADATA_DISABLED: 'true'
+        run: python3 -B new_lesson.py
