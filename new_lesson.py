@@ -104,8 +104,28 @@ def process_upload(s3, asset, kek, temp):
     publish(s3, video_id, asset)
 
 
+def pending(s3):
+    _, _, index = read_index(s3)
+    keys = set()
+    for page in s3.get_paginator("list_objects_v2").paginate(Bucket=move.BUCKET, Prefix=PREFIX):
+        keys.update(item["Key"] for item in page.get("Contents", []))
+    found = []
+    for key in sorted(keys):
+        asset = key[len(PREFIX):].split("/")[0]
+        if (key == PREFIX + asset + "/source.mp4" and move.ASSET.fullmatch(asset)
+                and PREFIX + asset + "/failed.json" not in keys
+                and "ad601d00" + asset[2:26] not in index["videos"]):
+            found.append(asset)
+    return found
+
+
 def main():
     os.umask(0o077)
+    if sys.argv[1:] == ["--pending"]:
+        count = len(pending(move.client()))
+        with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+            output.write("count=%d\n" % count)
+        return
     secret = os.environ.pop("MEDIA_KEK_HEX", "")
     move.check(move.HEX64.fullmatch(secret), "KEK format")
     kek = bytes.fromhex(secret)
@@ -113,7 +133,15 @@ def main():
     s3 = move.client()
     for name in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "CLOUDFLARE_ACCOUNT_ID"):
         os.environ.pop(name, None)
-    process_upload(s3, os.environ["UPLOAD_ASSET"], kek, os.environ.get("RUNNER_TEMP") or tempfile.gettempdir())
+    temp = os.environ.get("RUNNER_TEMP") or tempfile.gettempdir()
+    failed = 0
+    for asset in pending(s3):
+        try:
+            process_upload(s3, asset, kek, temp)
+        except Exception:
+            failed += 1
+            store_json(s3, PREFIX + asset + "/failed.json", b"{}")
+    move.check(failed == 0, "some lessons failed")
 
 
 if __name__ == "__main__":
